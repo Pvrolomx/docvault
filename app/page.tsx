@@ -79,24 +79,34 @@ async function decrypt(b64: string, key: CryptoKey) {
   const pt = await crypto.subtle.decrypt({ name:"AES-GCM", iv }, key, ct);
   return JSON.parse(new TextDecoder().decode(pt));
 }
+// Archivos: se cifran completos (IV de 12 bytes + texto cifrado) antes de subir
+async function encryptBytes(buf: ArrayBuffer, key: CryptoKey): Promise<Blob> {
+  const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
+  const ct = await crypto.subtle.encrypt({ name:"AES-GCM", iv }, key, buf);
+  return new Blob([iv, ct], { type: "application/octet-stream" });
+}
+async function decryptBytes(buf: ArrayBuffer, key: CryptoKey): Promise<ArrayBuffer> {
+  const all = new Uint8Array(buf);
+  return crypto.subtle.decrypt({ name:"AES-GCM", iv: all.slice(0, IV_LEN) }, key, all.slice(IV_LEN));
+}
 async function hashPwd(pwd: string) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(pwd + "_docvault_v1"));
   return btoa(String.fromCharCode(...new Uint8Array(buf)));
 }
 
 // ─── SUPABASE (REST directo) ─────────────────────────────────────────────────
-async function sbUpload(vaultId: string, catId: string, file: File): Promise<string> {
-  const ext = file.name.includes(".") ? file.name.substring(file.name.lastIndexOf(".")) : "";
+// Sube el archivo YA CIFRADO. La ruta no lleva extensión ni nombre: no revela qué es.
+async function sbUpload(vaultId: string, catId: string, data: Blob): Promise<string> {
   const uid = crypto.randomUUID();
-  const path = `${vaultId}/${catId}/${uid}${ext}`;
+  const path = `${vaultId}/${catId}/${uid}.enc`;
   const r = await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${path}`, {
     method: "POST",
     headers: {
       "apikey": SUPABASE_ANON,
       "Authorization": `Bearer ${SUPABASE_ANON}`,
-      "Content-Type": file.type || "application/octet-stream",
+      "Content-Type": "application/octet-stream",
     },
-    body: file,
+    body: data,
   });
   if (!r.ok) throw new Error(`Upload failed: ${r.status}`);
   return path;
@@ -111,6 +121,11 @@ async function sbSignedUrl(path: string): Promise<string> {
   const d = await r.json();
   return `${SUPABASE_URL}/storage/v1${d.signedURL}`;
 }
+async function sbFetchBytes(path: string): Promise<ArrayBuffer> {
+  const r = await fetch(await sbSignedUrl(path));
+  if (!r.ok) throw new Error(`Fetch failed: ${r.status}`);
+  return r.arrayBuffer();
+}
 async function sbDeleteObj(path: string) {
   await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${path}`, {
     method: "DELETE",
@@ -120,15 +135,16 @@ async function sbDeleteObj(path: string) {
 async function sbSave(vaultId: string, blob: string, salt: string) {
   const r = await fetch(`${SUPABASE_URL}/rest/v1/docvault_docs`, {
     method:"POST",
-    headers:{ "apikey":SUPABASE_ANON, "Authorization":`Bearer ${SUPABASE_ANON}`, "Content-Type":"application/json", "Prefer":"resolution=merge-duplicates,return=minimal" },
+    headers:{ "apikey":SUPABASE_ANON, "Authorization":`Bearer ${SUPABASE_ANON}`, "x-vault-id":vaultId, "Content-Type":"application/json", "Prefer":"resolution=merge-duplicates,return=minimal" },
     body: JSON.stringify({ vault_id:vaultId, blob, salt, updated_at:new Date().toISOString() }),
   });
   if (!r.ok) throw new Error(`Save failed: ${r.status}`);
 }
 async function sbLoad(vaultId: string) {
   const r = await fetch(`${SUPABASE_URL}/rest/v1/docvault_docs?vault_id=eq.${vaultId}&select=blob,salt`, {
-    headers:{ "apikey":SUPABASE_ANON, "Authorization":`Bearer ${SUPABASE_ANON}` },
+    headers:{ "apikey":SUPABASE_ANON, "Authorization":`Bearer ${SUPABASE_ANON}`, "x-vault-id":vaultId },
   });
+  if (!r.ok) throw new Error(`Load failed: ${r.status}`);
   const rows = await r.json();
   return rows.length ? rows[0] : null;
 }
@@ -142,6 +158,7 @@ type DocFile = {
   mime: string;
   notes: string;
   uploaded: number;
+  enc?: boolean;   // true = el archivo en Supabase está cifrado con la llave de la bóveda
 };
 type VaultData = Record<string, DocFile[]>;
 
@@ -269,7 +286,10 @@ export default function DocVault() {
       }
 
       try {
-        const path = await sbUpload(vid, catId, file);
+        const key = vaultKey[owner];
+        if (!key) throw new Error("Sin llave");
+        const cipher = await encryptBytes(await file.arrayBuffer(), key);
+        const path = await sbUpload(vid, catId, cipher);
         const baseName = file.name.replace(/\.[^.]+$/, "");
         newFiles.push({
           id: tempId,
@@ -279,6 +299,7 @@ export default function DocVault() {
           mime: file.type || "application/octet-stream",
           notes: "",
           uploaded: Date.now(),
+          enc: true,
         });
       } catch(e:any) {
         showToast(`Error: ${file.name}`, true);
@@ -337,28 +358,38 @@ export default function DocVault() {
     } catch { showToast("Error al sincronizar", true); }
   };
 
+  // Baja el archivo y, si está cifrado, lo descifra en el teléfono
+  const getPlainBlob = async (file: DocFile): Promise<Blob> => {
+    const raw = await sbFetchBytes(file.path);
+    if (!file.enc) return new Blob([raw], { type: file.mime });
+    const key = vaultKey[owner];
+    if (!key) throw new Error("Sin llave");
+    return new Blob([await decryptBytes(raw, key)], { type: file.mime });
+  };
+  const extFor = (file: DocFile) =>
+    file.mime === "application/pdf" ? ".pdf"
+    : file.mime.startsWith("image/") ? "." + file.mime.split("/")[1].replace("jpeg","jpg")
+    : file.mime.includes("wordprocessingml") ? ".docx"
+    : file.mime.includes("spreadsheetml") ? ".xlsx"
+    : file.mime === "text/plain" ? ".txt"
+    : "";
+
   const download = async (file: DocFile) => {
     try {
-      const url = await sbSignedUrl(file.path);
+      const blob = await getPlainBlob(file);
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      const ext = file.mime === "application/pdf" ? ".pdf" : "";
-      a.download = file.name + ext;
-      a.target = "_blank";
+      a.download = file.name + extFor(file);
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch { showToast("Error al descargar", true); }
   };
 
   const shareFile = async (file: DocFile) => {
     try {
-      const url = await sbSignedUrl(file.path);
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error("Fetch failed");
-      const blob = await resp.blob();
-      const ext = file.mime === "application/pdf" ? ".pdf"
-                : file.mime.startsWith("image/") ? "." + file.mime.split("/")[1].replace("jpeg","jpg")
-                : "";
-      const fileObj = new File([blob], file.name + ext, { type: file.mime });
+      const blob = await getPlainBlob(file);
+      const fileObj = new File([blob], file.name + extFor(file), { type: file.mime });
 
       if (typeof navigator !== "undefined" && navigator.canShare && navigator.canShare({ files: [fileObj] })) {
         await navigator.share({
@@ -375,6 +406,46 @@ export default function DocVault() {
         showToast("Error al compartir", true);
       }
     }
+  };
+
+  // ─── CIFRAR ARCHIVOS ANTIGUOS ──────────────────────────────────────────────
+  // Orden seguro: 1) sube copia cifrada  2) guarda la bóveda apuntando a la copia
+  // 3) solo entonces borra el original. Si algo falla antes del paso 2, nada se pierde.
+  const [migrating, setMigrating] = useState<string|null>(null);
+  const encryptOldFiles = async () => {
+    const key = vaultKey[owner], vid = vaultId[owner];
+    if (!key || !vid) { showToast("Sesión inválida", true); return; }
+    const data = vaultData[owner];
+    const pending = Object.entries(data).flatMap(([c, fs]) => fs.filter(f => !f.enc).map(f => ({c, f})));
+    if (!pending.length) return;
+    if (!confirm(`Se van a cifrar ${pending.length} archivo(s) de ${owner}. No cierres la app hasta que termine. ¿Seguir?`)) return;
+
+    const updated: VaultData = Object.fromEntries(Object.entries(data).map(([c, fs]) => [c, [...fs]]));
+    const oldPaths: string[] = [];
+    let fallos = 0;
+    for (let i = 0; i < pending.length; i++) {
+      const {c, f} = pending[i];
+      setMigrating(`Cifrando ${i+1} de ${pending.length}…`);
+      try {
+        const raw = await sbFetchBytes(f.path);
+        const newPath = await sbUpload(vid, c, await encryptBytes(raw, key));
+        updated[c] = updated[c].map(x => x.id === f.id ? {...x, path:newPath, enc:true} : x);
+        oldPaths.push(f.path);
+      } catch { fallos++; }
+    }
+    setMigrating("Guardando…");
+    try {
+      await persistVault(updated);
+      setVaultData(p => ({...p, [owner]:updated}));
+    } catch {
+      setMigrating(null);
+      showToast("No se pudo guardar; los originales siguen intactos", true);
+      return;
+    }
+    setMigrating("Borrando originales sin cifrar…");
+    for (const p of oldPaths) { try { await sbDeleteObj(p); } catch {} }
+    setMigrating(null);
+    showToast(fallos ? `${oldPaths.length} cifrados · ${fallos} fallaron (siguen sin cifrar)` : `${oldPaths.length} archivos cifrados ✓`, fallos > 0);
   };
 
   const switchOwner = (o: Owner) => {
@@ -473,6 +544,7 @@ export default function DocVault() {
   // PANTALLA APP
   // ─────────────────────────────────────────────────────────────────────────
   const total = Object.values(vaultData[owner]).reduce((n, arr) => n + arr.length, 0);
+  const sinCifrar = Object.values(vaultData[owner]).reduce((n, arr) => n + arr.filter(f => !f.enc).length, 0);
 
   return (
     <div style={S.page}>
@@ -550,9 +622,23 @@ export default function DocVault() {
           );
         })}
 
-        <div style={{textAlign:"center",padding:"28px 0 12px",color:"#a89680",fontSize:10,letterSpacing:"0.2em",fontWeight:600}}>
-          🔒 CIFRADO EXTREMO · {total} ARCHIVO{total!==1?"S":""}
-        </div>
+        {sinCifrar > 0 ? (
+          <div style={{textAlign:"center",padding:"28px 0 12px"}}>
+            <div style={{color:"#a84747",fontSize:11,letterSpacing:"0.1em",fontWeight:700,marginBottom:10}}>
+              ⚠ {sinCifrar} ARCHIVO{sinCifrar!==1?"S":""} SIN CIFRAR
+            </div>
+            <button onClick={encryptOldFiles} disabled={!!migrating}
+              style={{...S.chip, padding:"9px 16px", borderColor:pal.accent, color:"#fff",
+                background:`linear-gradient(135deg, ${pal.accent}, ${pal.light})`,
+                opacity: migrating ? 0.7 : 1, cursor: migrating ? "wait" : "pointer"}}>
+              {migrating || "🔐 CIFRAR AHORA"}
+            </button>
+          </div>
+        ) : (
+          <div style={{textAlign:"center",padding:"28px 0 12px",color:"#a89680",fontSize:10,letterSpacing:"0.2em",fontWeight:600}}>
+            🔒 CIFRADO · {total} ARCHIVO{total!==1?"S":""}
+          </div>
+        )}
         <div style={{textAlign:"center",paddingBottom:40}}>
           <button onClick={logout} style={{...S.chip, borderColor:"#d4c5a8", color:"#8a7a65", background:"#fff"}}>
             CERRAR BÓVEDA
