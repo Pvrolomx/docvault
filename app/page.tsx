@@ -26,6 +26,7 @@ const CATEGORIES_PERSONAL = [
 const CATEGORIES_CASTLE = [
   { id: "constitucion",  icon: "◈", label: "Constitución",      sub: "Acta · Estatutos · Modificaciones" },
   { id: "fiscal_emp",    icon: "◉", label: "Fiscal",            sub: "RFC · SAT · Declaraciones" },
+  { id: "domicilio_emp", icon: "◧", label: "Comprobante de Domicilio", sub: "CFE · Agua · Teléfono · Predial" },
   { id: "imss_emp",      icon: "◆", label: "IMSS & Nómina",     sub: "Patronal · Altas/Bajas" },
   { id: "permisos",      icon: "◫", label: "Permisos",          sub: "Uso suelo · Operación · Turismo" },
   { id: "contratos",     icon: "◳", label: "Contratos",         sub: "Arrendamiento · Servicios" },
@@ -150,6 +151,8 @@ export default function DocVault() {
   const [owner, setOwner]   = useState<Owner>("Rolo");
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState("");
+  // PIN que no encontró bóveda: se pide teclearlo de nuevo antes de crear una vacía
+  const [pendingNew, setPendingNew] = useState<{owner:Owner; pin:string}|null>(null);
 
   // Un solo estado por owner — simple
   const [vaultData, setVaultData] = useState<Record<Owner, VaultData>>({ Rolo:{}, Claudia:{}, Castle:{} });
@@ -196,6 +199,15 @@ export default function DocVault() {
         try { data = await decrypt(row.blob, key) as VaultData; }
         catch { setSyncing(false); setPinError("PIN incorrecto"); return; }
       } else {
+        // Sin bóveda para este PIN: puede ser un PIN mal tecleado.
+        // Solo se crea si el mismo PIN se teclea dos veces seguidas.
+        if (!pendingNew || pendingNew.owner !== owner || pendingNew.pin !== pinInput) {
+          setPendingNew({ owner, pin: pinInput });
+          setPinInput("");
+          setSyncing(false);
+          return;
+        }
+        setPendingNew(null);
         salt = genSalt();
         key = await deriveKey(pinInput, salt);
         const blob = await encrypt(data, key);
@@ -206,6 +218,7 @@ export default function DocVault() {
       setVaultKey(p => ({...p, [owner]:key}));
       setVaultSalt(p => ({...p, [owner]:salt}));
       setVaultData(p => ({...p, [owner]:data}));
+      setPendingNew(null);
       setPinInput(""); setScreen("app");
       setSyncing(false);
     } catch(e:any) {
@@ -399,7 +412,7 @@ export default function DocVault() {
               const p = PAL[o];
               const active = o === owner;
               return (
-                <button key={o} onClick={() => setOwner(o)}
+                <button key={o} onClick={() => { setOwner(o); setPendingNew(null); setPinError(""); }}
                   style={{
                     ...S.ownerBtn,
                     background: active ? p.tint : "#ffffff",
@@ -431,6 +444,13 @@ export default function DocVault() {
                 color: pal.ink,
               }}/>
             {pinError && <div style={S.err}>{pinError}</div>}
+            {pendingNew && pendingNew.owner === owner && !pinError && (
+              <div style={{...S.err, color:"#8a5a1f", lineHeight:1.5}}>
+                No encontré una bóveda de {owner} con ese PIN.<br/>
+                Si te equivocaste, escribe el PIN correcto.<br/>
+                Si quieres crear una bóveda NUEVA, vuelve a escribir el mismo PIN.
+              </div>
+            )}
             <button onClick={login} disabled={syncing}
               style={{
                 ...S.primaryBtn,
@@ -438,10 +458,10 @@ export default function DocVault() {
                 opacity: syncing ? 0.6 : 1,
                 cursor: syncing ? "wait" : "pointer",
               }}>
-              {syncing ? "ABRIENDO…" : "ABRIR BÓVEDA"}
+              {syncing ? "ABRIENDO…" : (pendingNew && pendingNew.owner === owner) ? "CONFIRMAR" : "ABRIR BÓVEDA"}
             </button>
             <div style={{fontSize:10,color:"#a89680",marginTop:14,textAlign:"center",fontStyle:"italic"}}>
-              Primera vez → tu PIN crea la bóveda
+              Primera vez → escribe tu PIN dos veces para crear la bóveda
             </div>
           </div>
         </div>
