@@ -95,11 +95,14 @@ async function hashPwd(pwd: string) {
 }
 
 // ─── SUPABASE (REST directo) ─────────────────────────────────────────────────
+// Codifica cada tramo de la ruta (el vault_id puede traer "+" y "=")
+const encPath = (p: string) => p.split("/").map(encodeURIComponent).join("/");
+
 // Sube el archivo YA CIFRADO. La ruta no lleva extensión ni nombre: no revela qué es.
 async function sbUpload(vaultId: string, catId: string, data: Blob): Promise<string> {
   const uid = crypto.randomUUID();
   const path = `${vaultId}/${catId}/${uid}.enc`;
-  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${path}`, {
+  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${encPath(path)}`, {
     method: "POST",
     headers: {
       "apikey": SUPABASE_ANON,
@@ -112,7 +115,7 @@ async function sbUpload(vaultId: string, catId: string, data: Blob): Promise<str
   return path;
 }
 async function sbSignedUrl(path: string): Promise<string> {
-  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/docvault-files/${path}`, {
+  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/docvault-files/${encPath(path)}`, {
     method: "POST",
     headers: { "apikey": SUPABASE_ANON, "Authorization": `Bearer ${SUPABASE_ANON}`, "Content-Type": "application/json" },
     body: JSON.stringify({ expiresIn: 3600 }),
@@ -127,7 +130,7 @@ async function sbFetchBytes(path: string): Promise<ArrayBuffer> {
   return r.arrayBuffer();
 }
 async function sbDeleteObj(path: string) {
-  await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${path}`, {
+  await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${encPath(path)}`, {
     method: "DELETE",
     headers: { "apikey": SUPABASE_ANON, "Authorization": `Bearer ${SUPABASE_ANON}` },
   });
@@ -141,7 +144,9 @@ async function sbSave(vaultId: string, blob: string, salt: string) {
   if (!r.ok) throw new Error(`Save failed: ${r.status}`);
 }
 async function sbLoad(vaultId: string) {
-  const r = await fetch(`${SUPABASE_URL}/rest/v1/docvault_docs?vault_id=eq.${vaultId}&select=blob,salt`, {
+  // OJO: el vault_id es base64 y puede traer "+", que en una URL se lee como espacio.
+  // Sin codificar, esa bóveda nunca se encuentra y la app la "crea" de nuevo encima.
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/docvault_docs?vault_id=eq.${encodeURIComponent(vaultId)}&select=blob,salt`, {
     headers:{ "apikey":SUPABASE_ANON, "Authorization":`Bearer ${SUPABASE_ANON}`, "x-vault-id":vaultId },
   });
   if (!r.ok) throw new Error(`Load failed: ${r.status}`);
