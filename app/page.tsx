@@ -95,14 +95,11 @@ async function hashPwd(pwd: string) {
 }
 
 // ─── SUPABASE (REST directo) ─────────────────────────────────────────────────
-// Codifica cada tramo de la ruta (el vault_id puede traer "+" y "=")
-const encPath = (p: string) => p.split("/").map(encodeURIComponent).join("/");
-
 // Sube el archivo YA CIFRADO. La ruta no lleva extensión ni nombre: no revela qué es.
 async function sbUpload(vaultId: string, catId: string, data: Blob): Promise<string> {
   const uid = crypto.randomUUID();
   const path = `${vaultId}/${catId}/${uid}.enc`;
-  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${encPath(path)}`, {
+  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${path}`, {
     method: "POST",
     headers: {
       "apikey": SUPABASE_ANON,
@@ -115,12 +112,19 @@ async function sbUpload(vaultId: string, catId: string, data: Blob): Promise<str
   return path;
 }
 async function sbSignedUrl(path: string): Promise<string> {
-  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/docvault-files/${encPath(path)}`, {
+  // OJO: aquí la ruta va SIN codificar. Si se codifica, Supabase firma una ruta y
+  // devuelve otra (%2B, %3D) y la descarga falla con "Invalid signature".
+  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/docvault-files/${path}`, {
     method: "POST",
     headers: { "apikey": SUPABASE_ANON, "Authorization": `Bearer ${SUPABASE_ANON}`, "Content-Type": "application/json" },
     body: JSON.stringify({ expiresIn: 3600 }),
   });
-  if (!r.ok) throw new Error(`Sign failed: ${r.status}`);
+  if (!r.ok) {
+    const body = await r.text().catch(() => "");
+    // El archivo ya no existe en el servidor (borrado): se avisa distinto
+    if (/not.?found/i.test(body)) throw new Error("NOT_FOUND");
+    throw new Error(`Sign failed: ${r.status}`);
+  }
   const d = await r.json();
   return `${SUPABASE_URL}/storage/v1${d.signedURL}`;
 }
@@ -130,7 +134,7 @@ async function sbFetchBytes(path: string): Promise<ArrayBuffer> {
   return r.arrayBuffer();
 }
 async function sbDeleteObj(path: string) {
-  await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${encPath(path)}`, {
+  await fetch(`${SUPABASE_URL}/storage/v1/object/docvault-files/${path}`, {
     method: "DELETE",
     headers: { "apikey": SUPABASE_ANON, "Authorization": `Bearer ${SUPABASE_ANON}` },
   });
@@ -427,7 +431,8 @@ export default function DocVault() {
 
     const updated: VaultData = Object.fromEntries(Object.entries(data).map(([c, fs]) => [c, [...fs]]));
     const oldPaths: string[] = [];
-    let fallos = 0;
+    const perdidos: {c:string; f:DocFile}[] = [];
+    let fallos = 0, quitadosN = 0;
     for (let i = 0; i < pending.length; i++) {
       const {c, f} = pending[i];
       setMigrating(`Cifrando ${i+1} de ${pending.length}…`);
@@ -436,7 +441,24 @@ export default function DocVault() {
         const newPath = await sbUpload(vid, c, await encryptBytes(raw, key));
         updated[c] = updated[c].map(x => x.id === f.id ? {...x, path:newPath, enc:true} : x);
         oldPaths.push(f.path);
-      } catch { fallos++; }
+      } catch (e: any) {
+        if (e?.message === "NOT_FOUND") perdidos.push({c, f}); else fallos++;
+      }
+    }
+    // Entradas que apuntan a archivos que ya no existen en el servidor
+    if (perdidos.length) {
+      const lista = perdidos.map(p => `• ${p.f.name}`).join("\n");
+      if (confirm(`Estos ${perdidos.length} archivo(s) ya no existen en el servidor (se borraron antes):\n\n${lista}\n\n¿Quitarlos de la lista? Si los necesitas, vuelve a subirlos.`)) {
+        for (const {c, f} of perdidos) updated[c] = updated[c].filter(x => x.id !== f.id);
+        quitadosN = perdidos.length;
+      } else {
+        fallos += perdidos.length;
+      }
+    }
+    if (!oldPaths.length && !quitadosN) {
+      setMigrating(null);
+      showToast(`No se pudo cifrar ninguno (${fallos} fallaron)`, true);
+      return;
     }
     setMigrating("Guardando…");
     try {
@@ -450,7 +472,8 @@ export default function DocVault() {
     setMigrating("Borrando originales sin cifrar…");
     for (const p of oldPaths) { try { await sbDeleteObj(p); } catch {} }
     setMigrating(null);
-    showToast(fallos ? `${oldPaths.length} cifrados · ${fallos} fallaron (siguen sin cifrar)` : `${oldPaths.length} archivos cifrados ✓`, fallos > 0);
+    const quitados = quitadosN ? ` · ${quitadosN} quitados de la lista` : "";
+    showToast(fallos ? `${oldPaths.length} cifrados${quitados} · ${fallos} fallaron` : `${oldPaths.length} cifrados${quitados} ✓`, fallos > 0);
   };
 
   const switchOwner = (o: Owner) => {
